@@ -1,0 +1,8 @@
+__title__ = 'python-slugify-blood'
+__author__ = 'Val Neekman'
+__author_email__ = ''
+__description__ = 'python-slugify 9.2.1 rebuilt in Blood'
+__url__ = 'https://github.com/un33k/python-slugify'
+__license__ = 'MIT; the transliteration table is under the Artistic License'
+__copyright__ = 'Copyright 2022 Val Neekman @ Neekware Inc.'
+__version__ = '9.2.1'

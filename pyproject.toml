@@ -1,0 +1,20 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "python-slugify-blood"
+version = "9.2.1"
+description = "python-slugify 9.2.1 rebuilt in Blood"
+readme = "README.md"
+requires-python = ">=3.10"
+license-files = ["licenses/*"]
+
+[project.scripts]
+slugify-blood = "slugify_blood.__main__:main"
+
+[tool.setuptools]
+packages = ["slugify_blood"]
+
+[tool.setuptools.package-data]
+slugify_blood = ["py.typed", "libslugblood.dylib"]

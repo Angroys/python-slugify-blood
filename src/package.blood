@@ -1,0 +1,5 @@
+/// Slug generation compatible with Python's python-slugify, built as a C library.
+Package {
+    name: "slugblood"
+    ffi: Ffi { symbols: ["slugblood_*"] }
+}

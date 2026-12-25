@@ -1,0 +1,1089 @@
+/// The slug pipeline of python-slugify 9.2.1 ("legacy" and "modern") over UTF-8 text.
+/// Text may hold lone surrogates in their three-byte form, as Python strings can.
+namespace slugblood
+
+// Bits of `flags`.
+const F_ENTITIES: u64 = 1
+const F_DECIMAL: u64 = 2
+const F_HEX: u64 = 4
+const F_LOWER: u64 = 8
+const F_UNICODE: u64 = 16
+const F_MODERN: u64 = 32
+const F_WORDS: u64 = 64
+const F_ORDER: u64 = 128
+/// Stop and answer `ASK_BACKEND` when a transliteration backend would be used.
+const F_ASK: u64 = 256
+/// Truncation: strip whitespace, because the separator was `None`.
+const F_NO_SEP: u64 = 512
+/// Truncation: the limit is not an integer, so Python could not slice with it.
+const F_NO_SLICE: u64 = 1024
+/// Truncation: the limit has a fraction, so no length equals it.
+const F_NO_EQUAL: u64 = 2048
+// Bits 16..19 and 20..23 hold the first and last stage; bits 32.. the longest decimal number.
+const STAGE_FROM: u64 = 16
+const STAGE_TO: u64 = 20
+const DIGIT_LIMIT: u64 = 32
+
+// Answers below `DONE`; otherwise the answer is `DONE` plus the length of the result.
+const ASK_BACKEND: u64 = 1
+const EMPTY_SEPARATOR: u64 = 2
+const CANNOT_SLICE: u64 = 3
+const NO_SEPARATOR: u64 = 4
+const BAD_OPTIONS: u64 = 5
+const DONE: u64 = 16
+
+priv const DASH: [u8; 1] = [45]
+
+// Bits of a `PROP` entry (gen.py writes them).
+const P_ALNUM: u16 = 1
+const P_MARK: u16 = 2
+const P_CASED: u16 = 4
+const P_IGNORABLE: u16 = 8
+const P_DIGIT: u16 = 16
+const P_NFKC: u16 = 512
+const P_NFKD: u16 = 1024
+const P_MARK_TEXT: u16 = 2048
+const P_TO_ASCII: u16 = 4096
+
+const TOO_BIG: u64 = 0x110000
+
+priv struct Refusal { code: u64 }
+
+@derive(Copy)
+priv struct Cp { c: u32, n: u64 }
+
+@derive(Copy)
+priv struct Span { from: u64, to: u64 }
+
+priv struct Rule { old: Span, new: Span }
+
+// ---- characters ----
+
+@inline
+@overflow(wrap)
+priv fn cp_at(s: [u8], i: u64) -> Cp {
+    let a = s[i].to_u32()
+    if a < 0x80 { return Cp { c: a, n: 1 } }
+    if a < 0xE0 { return Cp { c: ((a & 31) << 6) | (s[i + 1].to_u32() & 63), n: 2 } }
+    if a < 0xF0 {
+        return Cp { c: ((a & 15) << 12) | ((s[i + 1].to_u32() & 63) << 6) | (s[i + 2].to_u32() & 63), n: 3 }
+    }
+    let hi = ((a & 7) << 18) | ((s[i + 1].to_u32() & 63) << 12)
+    Cp { c: hi | ((s[i + 2].to_u32() & 63) << 6) | (s[i + 3].to_u32() & 63), n: 4 }
+}
+
+@inline
+@overflow(wrap)
+priv fn push_cp(mut o: std.bytes.Bytes, c: u32) {
+    if c < 0x80 {
+        o.push_byte(c.to_u8())
+    } else if c < 0x800 {
+        o.push_byte((0xC0 | (c >> 6)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    } else if c < 0x10000 {
+        o.push_byte((0xE0 | (c >> 12)).to_u8())
+        o.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    } else {
+        o.push_byte((0xF0 | (c >> 18)).to_u8())
+        o.push_byte((0x80 | ((c >> 12) & 63)).to_u8())
+        o.push_byte((0x80 | ((c >> 6) & 63)).to_u8())
+        o.push_byte((0x80 | (c & 63)).to_u8())
+    }
+}
+
+@inline
+priv fn prop(c: u32) -> u16 { PROP_B[PROP_P[(c >> 8).to_u64()].to_u64() * 256 + (c & 255).to_u64()] }
+
+@inline
+priv fn ccc(c: u32) -> u8 { CCC_B[CCC_P[(c >> 8).to_u64()].to_u64() * 256 + (c & 255).to_u64()] }
+
+@inline
+priv fn low(c: u32) -> u32 {
+    let l = LOW_B[LOW_P[(c >> 8).to_u64()].to_u64() * 256 + (c & 255).to_u64()]
+    if l == 0 { c } else { l }
+}
+
+@inline
+priv fn has(p: u16, bit: u16) -> bool { (p & bit) != 0 }
+
+@inline
+priv fn is_alnum7(b: u8) -> bool { (b >= '0' && b <= '9') || (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') }
+
+@inline
+priv fn is_digit7(b: u8) -> bool { b >= '0' && b <= '9' }
+
+/// `str.isspace`, for stripping with no separator.
+priv fn is_space(c: u32) -> bool {
+    (c >= 9 && c <= 13) || (c >= 28 && c <= 32) || c == 0x85 || c == 0xA0 || c == 0x1680
+        || (c >= 0x2000 && c <= 0x200A) || c == 0x2028 || c == 0x2029 || c == 0x202F || c == 0x205F || c == 0x3000
+}
+
+priv fn count_cps(s: [u8]) -> u64 {
+    let n: u64 = 0
+    for b in s { if (b & 0xC0) != 0x80 { n += 1 } }
+    n
+}
+
+/// The offset of character number `n`, or the end.
+priv fn offset_of(s: [u8], n: u64) -> u64 {
+    let left = n
+    for i in 0..s.len() {
+        if (s[i] & 0xC0) != 0x80 {
+            if left == 0 { return i }
+            left -= 1
+        }
+    }
+    s.len()
+}
+
+priv fn owned(s: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    o.push_bytes(s)
+    o
+}
+
+// ---- search and replace ----
+
+/// Offsets of every non-overlapping `needle`, left to right. Linear in the text.
+priv fn find_all(s: [u8], needle: [u8]) -> Vec<u64> {
+    let hits: Vec<u64> = []
+    let m = needle.len()
+    if m > s.len() { return hits }
+    if m <= 16 {
+        let at: u64 = 0
+        loop {
+            let i = std.bytes.find(s, at, s.len(), needle)
+            if i >= s.len() { break }
+            hits.push(i)
+            at = i + m
+        }
+        return hits
+    }
+    // Knuth-Morris-Pratt, so that repetitive input stays linear.
+    let back: Vec<u64> = Vec.filled(m, 0)
+    let k: u64 = 0
+    for i in 1..m {
+        while k > 0 && needle[i] != needle[k] { k = back[k - 1] }
+        if needle[i] == needle[k] { k += 1 }
+        back[i] = k
+    }
+    k = 0
+    for i in 0..s.len() {
+        while k > 0 && s[i] != needle[k] { k = back[k - 1] }
+        if s[i] == needle[k] { k += 1 }
+        if k == m {
+            hits.push(i + 1 - m)
+            k = 0
+        }
+    }
+    hits
+}
+
+/// Python's `str.replace`; an empty `old` matches around every character.
+priv fn replace(s: [u8], old: [u8], new: [u8]) -> std.bytes.Bytes {
+    if old.len() == 0 {
+        let o = std.bytes.Bytes.with_capacity(s.len() + new.len())
+        for b in s {
+            if (b & 0xC0) != 0x80 { o.push_bytes(new) }
+            o.push_byte(b)
+        }
+        o.push_bytes(new)
+        return o
+    }
+    let hits = find_all(s, old)
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    let at: u64 = 0
+    for h in hits {
+        o.push_bytes(s[at..h])
+        o.push_bytes(new)
+        at = h + old.len()
+    }
+    o.push_bytes(s[at..s.len()])
+    o
+}
+
+// ---- entities ----
+
+priv fn entity(key: u64) -> u32 {
+    let lo: u64 = 0
+    let hi: u64 = ENT_K.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if ENT_K[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < ENT_K.len() && ENT_K[lo] == key { ENT_V[lo] } else { 0 }
+}
+
+/// `&eacute;` and the other HTML 4 names.
+@overflow(wrap)
+priv fn decode_names(s: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let amp = std.bytes.find_byte(s, i, n, '&')
+        o.push_bytes(s[i..amp])
+        if amp == n { break }
+        let key: u64 = 0
+        let j = amp + 1
+        while j < n && j < amp + 9 && is_alnum7(s[j]) {
+            key = (key << 8) | s[j].to_u64()
+            j += 1
+        }
+        let c: u32 = if j < n && s[j] == ';' { entity(key) } else { 0 }
+        if c != 0 {
+            push_cp(mut o, c)
+            i = j + 1
+        } else {
+            o.push_byte('&')
+            i = amp + 1
+        }
+    }
+    o
+}
+
+@derive(Copy)
+priv struct Digit { value: u64, n: u64 }
+
+/// The digit at `i` in `base`; `n` is 0 when there is none. Any script's decimal digits count.
+@inline
+priv fn digit_at(s: [u8], i: u64, base: u64) -> Digit {
+    let b = s[i]
+    if is_digit7(b) { return Digit { value: (b - '0').to_u64(), n: 1 } }
+    if b < 0x80 {
+        let l = b | 32
+        if base == 16 && l >= 'a' && l <= 'f' { return Digit { value: (l - 'a').to_u64() + 10, n: 1 } }
+        return Digit { value: 0, n: 0 }
+    }
+    let k = cp_at(s, i)
+    let p = prop(k.c)
+    if has(p, P_DIGIT) { Digit { value: ((p >> 5) & 15).to_u64(), n: k.n } } else { Digit { value: 0, n: 0 } }
+}
+
+/// `&#39;` (base 10) or `&#x27;` (base 16). Legacy leaves the whole text alone (`.None`) when any
+/// reference is out of range; modern leaves only that reference.
+priv fn decode_numbers(s: [u8], base: u64, modern: bool, digit_limit: u64) -> Option<std.bytes.Bytes> {
+    let o = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let amp = std.bytes.find_byte(s, i, n, '&')
+        o.push_bytes(s[i..amp])
+        if amp == n { break }
+        let j = amp + 1
+        let open = j < n && s[j] == '#'
+        j += 1
+        if open && base == 16 {
+            open = j < n && (s[j] == 'x' || (modern && s[j] == 'X'))
+            j += 1
+        }
+        let value: u64 = 0
+        let digits: u64 = 0
+        while open && j < n {
+            let d = digit_at(s, j, base)
+            if d.n == 0 { break }
+            value = std.num.min(value * base + d.value, TOO_BIG)
+            digits += 1
+            j += d.n
+        }
+        if digits == 0 || j >= n || s[j] != ';' {
+            o.push_byte('&')
+            i = amp + 1
+            continue
+        }
+        let bad = value >= TOO_BIG || (base == 10 && digit_limit > 0 && digits > digit_limit)
+        if bad && !modern { return .None }
+        if bad || (modern && value >= 0xD800 && value <= 0xDFFF) {
+            o.push_bytes(s[amp..j + 1])
+        } else {
+            push_cp(mut o, value.to_u32())
+        }
+        i = j + 1
+    }
+    .Some(o)
+}
+
+priv fn decode(move s: std.bytes.Bytes, flags: u64) -> std.bytes.Bytes {
+    if std.bytes.find_byte(s.view_of(), 0, s.len(), '&') == s.len() { return s }
+    let modern = (flags & F_MODERN) != 0
+    let t = s
+    if (flags & F_ENTITIES) != 0 { t = decode_names(t.view_of()) }
+    if (flags & F_DECIMAL) != 0 {
+        if decode_numbers(t.view_of(), 10, modern, flags >> DIGIT_LIMIT) is .Some(d) { t = d }
+    }
+    if (flags & F_HEX) != 0 {
+        if decode_numbers(t.view_of(), 16, modern, 0) is .Some(d) { t = d }
+    }
+    t
+}
+
+// ---- normalization ----
+
+/// Sorts a run of combining marks by class, keeping the order within a class.
+/// Each entry is class << 56 | position << 24 | character.
+priv fn sort_marks(mut run: Vec<u64>) {
+    if run.len() < 2 { return }
+    if run.len() > 24 {
+        run.sort_u64()
+        return
+    }
+    for i in 1..run.len() {
+        let x = run[i]
+        let j = i
+        while j > 0 && run[j - 1] > x {
+            run[j] = run[j - 1]
+            j -= 1
+        }
+        run[j] = x
+    }
+}
+
+/// Collects decomposed characters in canonical order.
+priv struct Decomposer {
+    out: Vec<u32>
+    run: Vec<u64>
+}
+
+priv fn Decomposer.flush(mut d: Decomposer) {
+    if d.run.len() == 0 { return }
+    sort_marks(mut d.run)
+    for x in d.run { d.out.push((x & 0xFF_FFFF).to_u32()) }
+    d.run.clear()
+}
+
+@overflow(wrap)
+priv fn Decomposer.add(mut d: Decomposer, c: u32) {
+    let k = ccc(c)
+    if k == 0 {
+        d.flush()
+        d.out.push(c)
+    } else {
+        let at = d.run.len()
+        d.run.push((k.to_u64() << 56) | (at << 24) | c.to_u64())
+    }
+}
+
+@overflow(wrap)
+priv fn Decomposer.decompose(mut d: Decomposer, c: u32) {
+    if c >= 0xAC00 && c < 0xAC00 + 11172 {
+        let i = c - 0xAC00
+        d.flush()
+        d.out.push(0x1100 + i / 588)
+        d.out.push(0x1161 + (i % 588) / 28)
+        if i % 28 != 0 { d.out.push(0x11A7 + i % 28) }
+        return
+    }
+    let e = DE_B[DE_P[(c >> 8).to_u64()].to_u64() * 256 + (c & 255).to_u64()].to_u64()
+    if e == 0 {
+        d.add(c)
+    } else {
+        for i in DE_OFF[e]..DE_OFF[e + 1] { d.add(DE_POOL[i.to_u64()]) }
+    }
+}
+
+/// The offset of the first character whose `PROP` lacks `bit`, or the end.
+@inline
+priv fn first_without(s: [u8], from: u64, bit: u16) -> u64 {
+    let i = from
+    while i < s.len() {
+        if s[i] < 0x80 {
+            i += 1
+        } else {
+            let k = cp_at(s, i)
+            if !has(prop(k.c), bit) { return i }
+            i += k.n
+        }
+    }
+    i
+}
+
+priv fn nfkd(move s: std.bytes.Bytes) -> std.bytes.Bytes {
+    let n = s.len()
+    let i = first_without(s.view_of(), 0, P_NFKD)
+    if i == n { return s }
+    let v = s.view_of()
+    let o = std.bytes.Bytes.with_capacity(n + n / 4)
+    let d = Decomposer { out: [], run: [] }
+    let at: u64 = 0
+    while i < n {
+        // Marks only move within a run of characters that change or combine.
+        o.push_bytes(v[at..i])
+        while i < n {
+            let k = cp_at(v, i)
+            if has(prop(k.c), P_NFKD) { break }
+            d.decompose(k.c)
+            i += k.n
+            if d.out.len() >= 4096 {
+                for c in d.out { push_cp(mut o, c) }
+                d.out.clear()
+            }
+        }
+        d.flush()
+        for c in d.out { push_cp(mut o, c) }
+        d.out.clear()
+        at = i
+        i = first_without(v, i, P_NFKD)
+    }
+    o.push_bytes(v[at..n])
+    o
+}
+
+/// The character `a` and `b` combine into, or 0.
+@overflow(wrap)
+priv fn compose_pair(a: u32, b: u32) -> u32 {
+    if a >= 0x1100 && a < 0x1113 && b >= 0x1161 && b < 0x1176 {
+        return 0xAC00 + ((a - 0x1100) * 21 + (b - 0x1161)) * 28
+    }
+    if a >= 0xAC00 && a < 0xAC00 + 11172 && (a - 0xAC00) % 28 == 0 && b > 0x11A7 && b < 0x11C3 {
+        return a + (b - 0x11A7)
+    }
+    let key = (a.to_u64() << 32) | b.to_u64()
+    let lo: u64 = 0
+    let hi: u64 = PAIR_K.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if PAIR_K[mid] < key { lo = mid + 1 } else { hi = mid }
+    }
+    if lo < PAIR_K.len() && PAIR_K[lo] == key { PAIR_V[lo] } else { 0 }
+}
+
+/// Composes `v` in place and writes it to `o`.
+priv fn compose_into(mut v: Vec<u32>, mut o: std.bytes.Bytes) {
+    let w: u64 = 0
+    let starter: u64 = 0
+    let have = false
+    let last: u8 = 0
+    for i in 0..v.len() {
+        let c = v[i]
+        let k = ccc(c)
+        if have && (last == 0 || last < k) {
+            let p = compose_pair(v[starter], c)
+            if p != 0 {
+                v[starter] = p
+                continue
+            }
+        }
+        if k == 0 {
+            starter = w
+            have = true
+        }
+        last = k
+        v[w] = c
+        w += 1
+    }
+    for i in 0..w { push_cp(mut o, v[i]) }
+}
+
+priv fn nfkc(move s: std.bytes.Bytes) -> std.bytes.Bytes {
+    let n = s.len()
+    let i = first_without(s.view_of(), 0, P_NFKC)
+    if i == n { return s }
+    let v = s.view_of()
+    let o = std.bytes.Bytes.with_capacity(n)
+    let d = Decomposer { out: [], run: [] }
+    let at: u64 = 0
+    while i < n {
+        // A segment is the last unaffected character and everything up to the next one.
+        let from = i
+        if from > at {
+            from -= 1
+            while from > at && (v[from] & 0xC0) == 0x80 { from -= 1 }
+        }
+        o.push_bytes(v[at..from])
+        while from < i {
+            let k = cp_at(v, from)
+            d.decompose(k.c)
+            from += k.n
+        }
+        while i < n {
+            let k = cp_at(v, i)
+            if has(prop(k.c), P_NFKC) { break }
+            d.decompose(k.c)
+            i += k.n
+        }
+        d.flush()
+        compose_into(mut d.out, mut o)
+        d.out.clear()
+        at = i
+        i = first_without(v, i, P_NFKC)
+    }
+    o.push_bytes(v[at..n])
+    o
+}
+
+// ---- transliteration (text-unidecode) ----
+
+/// Writes the transliteration of a character that NFKD leaves alone or splits.
+@inline
+priv fn push_latin(mut o: std.bytes.Bytes, c: u32) {
+    let e = TR_B[TR_P[(c >> 8).to_u64()].to_u64() * 256 + (c & 255).to_u64()].to_u64()
+    for i in TR_OFF[e]..TR_OFF[e + 1] { o.push_byte(TR_POOL[i.to_u64()]) }
+}
+
+/// NFKD, then text-unidecode, in one pass. With `quotes`, runs of `'` in `s` first become `-`.
+/// `.None` when marks that have text of their own would need sorting first.
+@overflow(wrap)
+priv fn latin(s: [u8], quotes: bool) -> Option<std.bytes.Bytes> {
+    let o = std.bytes.Bytes.with_capacity(s.len() + 16)
+    let i: u64 = 0
+    let n = s.len()
+    while i < n {
+        let b = s[i]
+        if b < 0x80 {
+            if b != '\'' || !quotes {
+                o.push_byte(b)
+            } else if i == 0 || s[i - 1] != '\'' {
+                o.push_byte('-')
+            }
+            i += 1
+            continue
+        }
+        let k = cp_at(s, i)
+        i += k.n
+        if k.c >= 0xAC00 && k.c < 0xAC00 + 11172 {
+            let h = k.c - 0xAC00
+            push_latin(mut o, 0x1100 + h / 588)
+            push_latin(mut o, 0x1161 + (h % 588) / 28)
+            if h % 28 != 0 { push_latin(mut o, 0x11A7 + h % 28) }
+            continue
+        }
+        if has(prop(k.c), P_MARK_TEXT) { return .None }
+        push_latin(mut o, k.c)
+    }
+    .Some(o)
+}
+
+/// Whether NFKD of `s` holds anything beyond ASCII.
+priv fn needs_backend(s: [u8]) -> bool { first_without(s, 0, P_TO_ASCII) < s.len() }
+
+// ---- case, quotes, numbers ----
+
+priv fn lower(move s: std.bytes.Bytes) -> std.bytes.Bytes {
+    let v = s.view_of()
+    let o = std.bytes.Bytes.with_capacity(v.len())
+    let i: u64 = 0
+    // Whether the last character that is not case-ignorable is cased.
+    let cased = false
+    while i < v.len() {
+        let b = v[i]
+        if b < 0x80 {
+            let up = b >= 'A' && b <= 'Z'
+            let l = if up { b | 32 } else { b }
+            o.push_byte(l)
+            if l >= 'a' && l <= 'z' {
+                cased = true
+            } else if !has(prop(b.to_u32()), P_IGNORABLE) {
+                cased = false
+            }
+            i += 1
+            continue
+        }
+        let k = cp_at(v, i)
+        i += k.n
+        if k.c == 0x3A3 {
+            push_cp(mut o, if cased && !cased_follows(v, i) { 0x3C2 } else { 0x3C3 })
+        } else if k.c == 0x130 {
+            o.push_byte('i')
+            push_cp(mut o, 0x307)
+        } else {
+            push_cp(mut o, low(k.c))
+        }
+        let p = prop(k.c)
+        if !has(p, P_IGNORABLE) { cased = has(p, P_CASED) }
+    }
+    o
+}
+
+priv fn cased_follows(s: [u8], from: u64) -> bool {
+    let i = from
+    while i < s.len() {
+        let k = cp_at(s, i)
+        let p = prop(k.c)
+        if !has(p, P_IGNORABLE) { return has(p, P_CASED) }
+        i += k.n
+    }
+    false
+}
+
+priv fn quotes_to_dash(move s: std.bytes.Bytes) -> std.bytes.Bytes {
+    let v = s.view_of()
+    let i = std.bytes.find_byte(v, 0, v.len(), '\'')
+    if i == v.len() { return s }
+    let o = std.bytes.Bytes.with_capacity(v.len())
+    o.push_bytes(v[0..i])
+    for j in i..v.len() {
+        if v[j] != '\'' {
+            o.push_byte(v[j])
+        } else if j == i || v[j - 1] != '\'' {
+            o.push_byte('-')
+        }
+    }
+    o
+}
+
+/// Drops quotes, then commas between two digits.
+priv fn quotes_and_commas(move s: std.bytes.Bytes) -> std.bytes.Bytes {
+    let v = s.view_of()
+    if std.bytes.find_byte2(v, 0, v.len(), '\'', ',') == v.len() { return s }
+    let o = std.bytes.Bytes.with_capacity(v.len())
+    let i: u64 = 0
+    let digit = false
+    while i < v.len() {
+        let k = cp_at(v, i)
+        i += k.n
+        if k.c == '\'' { continue }
+        if k.c == ',' && digit {
+            let j = i
+            while j < v.len() && v[j] == '\'' { j += 1 }
+            if j < v.len() && has(prop(cp_at(v, j).c), P_DIGIT) {
+                digit = false
+                continue
+            }
+        }
+        digit = has(prop(k.c), P_DIGIT)
+        push_cp(mut o, k.c)
+    }
+    o
+}
+
+// ---- filters ----
+
+/// The ASCII case of everything from quotes to the default filter and dash clean-up, written to
+/// `o` with `dash` between words. `quotes`: `'` separates words, otherwise it vanishes.
+/// The caller makes `o` at least as long as `s`.
+@overflow(wrap)
+priv fn fused(s: [u8], quotes: bool, lowercase: bool, dash: u8, mut o: [u8]) -> u64 {
+    let w: u64 = 0
+    let gap = false
+    let n = s.len()
+    let digit = false
+    for i in 0..n {
+        let b = s[i]
+        if is_alnum7(b) {
+            if gap && w > 0 {
+                o[w] = dash
+                w += 1
+            }
+            gap = false
+            digit = b <= '9'
+            o[w] = if lowercase && b <= 'Z' && b >= 'A' { b | 32 } else { b }
+            w += 1
+            continue
+        }
+        if b == '\'' && !quotes { continue }
+        if b == ',' && digit {
+            let j = i + 1
+            if !quotes { while j < n && s[j] == '\'' { j += 1 } }
+            if j < n && is_digit7(s[j]) {
+                digit = false
+                continue
+            }
+        }
+        digit = false
+        gap = true
+    }
+    w
+}
+
+/// Every run outside the allowed characters becomes one `-`, none at the ends.
+/// With `each`, every disallowed character becomes a `-` of its own and none are dropped.
+priv fn filter(v: [u8], unicode: bool, modern: bool, each: bool) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(v.len())
+    let gap = false
+    let word = false
+    let i: u64 = 0
+    while i < v.len() {
+        let k = cp_at(v, i)
+        i += k.n
+        let keep = if k.n == 1 {
+            is_alnum7(v[i - 1])
+        } else if !unicode {
+            false
+        } else {
+            let p = prop(k.c)
+            if has(p, P_ALNUM) {
+                true
+            } else if !modern || !word {
+                false
+            } else if has(p, P_MARK) {
+                true
+            } else if (k.c == 0x200C || k.c == 0x200D) && i < v.len() {
+                (prop(cp_at(v, i).c) & (P_ALNUM | P_MARK)) != 0
+            } else {
+                false
+            }
+        }
+        word = keep
+        if !keep {
+            if each { o.push_byte('-') } else { gap = true }
+            continue
+        }
+        if gap && o.len() > 0 { o.push_byte('-') }
+        gap = false
+        o.push_bytes(v[i - k.n..i])
+    }
+    o
+}
+
+/// Collapses runs of `-` and strips them from the ends.
+priv fn dashes(v: [u8]) -> std.bytes.Bytes {
+    let o = std.bytes.Bytes.with_capacity(v.len())
+    let gap = false
+    for b in v {
+        if b == '-' {
+            gap = true
+            continue
+        }
+        if gap && o.len() > 0 { o.push_byte('-') }
+        gap = false
+        o.push_byte(b)
+    }
+    o
+}
+
+// ---- stop words ----
+
+priv fn compare(a: [u8], b: [u8]) -> std.Ordering {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n { if a[i] != b[i] { return a[i].cmp(b[i]) } }
+    a.len().cmp(b.len())
+}
+
+priv fn drop_words(v: [u8], opts: [u8], move words: Vec<Span>) -> std.bytes.Bytes {
+    words.sort_by { a, b => compare(opts[a.from..a.to], opts[b.from..b.to]) }
+    let o = std.bytes.Bytes.with_capacity(v.len())
+    let at: u64 = 0
+    let first = true
+    while at <= v.len() {
+        let end = std.bytes.find_byte(v, at, v.len(), '-')
+        let word = v[at..end]
+        let lo: u64 = 0
+        let hi = words.len()
+        while lo < hi {
+            let mid = (lo + hi) / 2
+            if compare(opts[words[mid].from..words[mid].to], word) is .Less { lo = mid + 1 } else { hi = mid }
+        }
+        if lo == words.len() || opts[words[lo].from..words[lo].to] != word {
+            if !first { o.push_byte('-') }
+            first = false
+            o.push_bytes(word)
+        }
+        at = end + 1
+    }
+    o
+}
+
+// ---- truncation ----
+
+priv fn in_set(c: u32, set: [u8], spaces: bool) -> bool {
+    if spaces { return is_space(c) }
+    let i: u64 = 0
+    while i < set.len() {
+        let k = cp_at(set, i)
+        if k.c == c { return true }
+        i += k.n
+    }
+    false
+}
+
+/// `str.strip(set)`, or `str.strip()` with `spaces`.
+priv fn strip(s: [u8], set: [u8], spaces: bool) -> Span {
+    let from: u64 = 0
+    let to = s.len()
+    while from < to {
+        let k = cp_at(s, from)
+        if !in_set(k.c, set, spaces) { break }
+        from += k.n
+    }
+    while to > from {
+        let i = to - 1
+        while i > from && (s[i] & 0xC0) == 0x80 { i -= 1 }
+        if !in_set(cp_at(s, i).c, set, spaces) { break }
+        to = i
+    }
+    Span { from, to }
+}
+
+/// `smart_truncate`. `max` is a character count; 0 means no limit, a negative one counts from the end.
+priv fn truncate(whole: [u8], max: i64, sep: [u8], flags: u64) -> std.bytes.Bytes fails { Refusal } {
+    let spaces = (flags & F_NO_SEP) != 0
+    let inner = strip(whole, sep, spaces)
+    let s = whole[inner.from..inner.to]
+    if max == 0 { return owned(s) }
+    let total = count_cps(s)
+    if max > 0 && total < max.to_u64() { return owned(s) }
+    let cut: u64 = if max > 0 {
+        max.to_u64()
+    } else {
+        let drop = (0 - max).to_u64()
+        if drop > total { 0 } else { total - drop }
+    }
+    let sliceable = (flags & F_NO_SLICE) == 0
+    if (flags & F_WORDS) == 0 {
+        if !sliceable { fail Refusal { code: CANNOT_SLICE } }
+        let head = s[0..offset_of(s, cut)]
+        let k = strip(head, sep, spaces)
+        return owned(head[k.from..k.to])
+    }
+    if spaces { fail Refusal { code: NO_SEPARATOR } }
+    if sep.len() == 0 { fail Refusal { code: EMPTY_SEPARATOR } }
+    let hits = find_all(s, sep)
+    if hits.len() == 0 {
+        if !sliceable { fail Refusal { code: CANNOT_SLICE } }
+        return owned(s[0..offset_of(s, cut)])
+    }
+    let o = std.bytes.Bytes.new()
+    let length: u64 = 0
+    let sep_length = count_cps(sep)
+    let at: u64 = 0
+    if max > 0 {
+        let limit = max.to_u64()
+        for i in 0..=hits.len() {
+            let end = if i < hits.len() { hits[i] } else { s.len() }
+            let word = s[at..end]
+            at = end + sep.len()
+            if word.len() == 0 { continue }
+            let next = length + count_cps(word)
+            if next < limit {
+                o.push_bytes(word)
+                o.push_bytes(sep)
+                length = next + sep_length
+            } else if next == limit && (flags & F_NO_EQUAL) == 0 {
+                o.push_bytes(word)
+                break
+            } else if (flags & F_ORDER) != 0 {
+                break
+            }
+        }
+    }
+    if o.len() == 0 {
+        if !sliceable { fail Refusal { code: CANNOT_SLICE } }
+        o = owned(s[0..offset_of(s, cut)])
+    }
+    let k = strip(o.view_of(), sep, false)
+    owned(o.view_of()[k.from..k.to])
+}
+
+priv fn push_repeated(mut o: std.bytes.Bytes, sep: [u8], times: u64) {
+    if sep.len() == 0 { return }
+    for _ in 0..times { o.push_bytes(sep) }
+}
+
+/// The modern length budget: `v` is `-` separated, the result uses `sep` and never exceeds `max`.
+priv fn budget(v: [u8], max: i64, sep: [u8], flags: u64) -> std.bytes.Bytes {
+    if max <= 0 { return replace(v, DASH[0..1], sep) }
+    let limit = max.to_u64()
+    let sep_length = count_cps(sep)
+    let marks: u64 = 0
+    for b in v { if b == '-' { marks += 1 } }
+    if count_cps(v) - marks + marks * sep_length <= limit { return replace(v, DASH[0..1], sep) }
+    let o = std.bytes.Bytes.new()
+    let length: u64 = 0
+    // Separators between the last word written and this one.
+    let gap: u64 = 0
+    if (flags & F_WORDS) != 0 {
+        let first = true
+        let at: u64 = 0
+        while at <= v.len() {
+            let end = std.bytes.find_byte(v, at, v.len(), '-')
+            let word = v[at..end]
+            at = end + 1
+            if word.len() > 0 {
+                let times = if length > 0 || first { gap } else { 0 }
+                first = false
+                gap = 0
+                let next = length + times * sep_length + count_cps(word)
+                if next <= limit {
+                    push_repeated(mut o, sep, times)
+                    o.push_bytes(word)
+                    length = next
+                } else if (flags & F_ORDER) != 0 {
+                    break
+                }
+            }
+            gap += 1
+        }
+        if o.len() > 0 { return o }
+        gap = 0
+    }
+    let at: u64 = 0
+    while at <= v.len() {
+        let end = std.bytes.find_byte(v, at, v.len(), '-')
+        let word = v[at..end]
+        at = end + 1
+        if word.len() > 0 {
+            let used = length + gap * sep_length
+            if used >= limit { break }
+            let room = limit - used
+            let size = count_cps(word)
+            let to = if size > room { offset_of(word, room) } else { word.len() }
+            while to >= 3 && word[to - 3] == 0xE2 && word[to - 2] == 0x80 && (word[to - 1] == 0x8C || word[to - 1] == 0x8D) {
+                to -= 3
+            }
+            push_repeated(mut o, sep, gap)
+            o.push_bytes(word[0..to])
+            if size > room { break }
+            length = used + size
+            gap = 0
+        }
+        gap += 1
+    }
+    o
+}
+
+// ---- options ----
+
+priv struct Options {
+    sep: Span
+    rules: Vec<Rule>
+    stops: Vec<Span>
+}
+
+priv fn read_u32(b: [u8], mut at: u64) -> u64 fails { Refusal } {
+    if at + 4 > b.len() { fail Refusal { code: BAD_OPTIONS } }
+    let v = b[at].to_u64() | (b[at + 1].to_u64() << 8) | (b[at + 2].to_u64() << 16) | (b[at + 3].to_u64() << 24)
+    at += 4
+    v
+}
+
+priv fn read_span(b: [u8], mut at: u64) -> Span fails { Refusal } {
+    let n = read_u32(b, mut at)?
+    if at + n > b.len() { fail Refusal { code: BAD_OPTIONS } }
+    let from = at
+    at += n
+    Span { from, to: at }
+}
+
+/// Separator, rule count, rules, stop word count, stop words; numbers are little-endian u32 and
+/// each text has its length in front. No bytes at all means the defaults.
+priv fn read_options(b: [u8]) -> Options fails { Refusal } {
+    let o = Options { sep: Span { from: 0, to: 0 }, rules: [], stops: [] }
+    if b.len() == 0 { return o }
+    let at: u64 = 0
+    o.sep = read_span(b, mut at)?
+    for _ in 0..read_u32(b, mut at)? {
+        let old = read_span(b, mut at)?
+        let new = read_span(b, mut at)?
+        o.rules.push(Rule { old, new })
+    }
+    for _ in 0..read_u32(b, mut at)? { o.stops.push(read_span(b, mut at)?) }
+    o
+}
+
+// ---- the pipeline ----
+
+/// Stages: 0 rules before, 1 quotes and normalization, 2 transliteration, 3 entities, case and
+/// numbers, 4 default filter, 5 dashes, 6 stop words, 7 rules after, 8 length and separator.
+/// 9 is `smart_truncate` on its own, 10 the modern Unicode filter, one `-` per character.
+priv fn run(text: [u8], flags: u64, max: i64, opts: [u8]) -> std.bytes.Bytes fails { Refusal } {
+    let from = (flags >> STAGE_FROM) & 15
+    let to = (flags >> STAGE_TO) & 15
+    let unicode = (flags & F_UNICODE) != 0
+    let modern = (flags & F_MODERN) != 0
+    let o = read_options(opts)?
+    let sep: [u8] = if opts.len() == 0 { DASH[0..1] } else { opts[o.sep.from..o.sep.to] }
+    if from == 10 { return filter(text, true, true, true) }
+    if from == 9 { return truncate(text, max, sep, flags)? }
+
+    let t = std.bytes.Bytes.new()
+    let taken = false
+    if from == 0 {
+        for r in o.rules {
+            let next = replace(if taken { t.view_of() } else { text }, opts[r.old.from..r.old.to], opts[r.new.from..r.new.to])
+            t = next
+            taken = true
+        }
+    }
+    if from <= 1 && to >= 1 {
+        let ascii = std.bytes.is_ascii(if taken { t.view_of() } else { text })
+        let direct = !unicode && !ascii && to >= 2 && !modern && (flags & F_ASK) == 0
+        if direct {
+            if latin(if taken { t.view_of() } else { text }, true) is .Some(l) {
+                t = l
+                taken = true
+            } else {
+                direct = false
+            }
+        }
+        if !direct {
+            if !taken { t = owned(text) }
+            taken = true
+            if modern { t = decode(move t, flags) }
+            t = quotes_to_dash(move t)
+            if unicode {
+                t = nfkc(move t)
+            } else {
+                if (flags & F_ASK) != 0 && needs_backend(t.view_of()) { fail Refusal { code: ASK_BACKEND } }
+                t = nfkd(move t)
+            }
+        }
+    }
+    if !taken { t = owned(text) }
+    // After `direct` the text is ASCII already and this does nothing.
+    if from <= 2 && to >= 2 && !unicode && !std.bytes.is_ascii(t.view_of()) {
+        // Already decomposed and in order, so each character stands for itself.
+        let l = std.bytes.Bytes.with_capacity(t.len() + 16)
+        let i: u64 = 0
+        let v = t.view_of()
+        while i < v.len() {
+            let k = cp_at(v, i)
+            if k.n == 1 { l.push_byte(v[i]) } else { push_latin(mut l, k.c) }
+            i += k.n
+        }
+        t = l
+    }
+    if from <= 3 && to >= 3 {
+        if !modern { t = decode(move t, flags) }
+        let ascii = std.bytes.is_ascii(t.view_of())
+        if ascii && to >= 5 {
+            let w = Vec.filled<u8>(t.len(), 0)
+            let n = fused(t.view_of(), false, (flags & F_LOWER) != 0, '-', mut w.view_of_mut())
+            w.truncate(n)
+            t = std.bytes.Bytes.from_vec(move w)
+        } else {
+            if !ascii { t = if unicode { nfkc(move t) } else { nfkd(move t) } }
+            if (flags & F_LOWER) != 0 { t = lower(move t) }
+            t = quotes_and_commas(move t)
+            if to >= 4 { t = filter(t.view_of(), unicode, modern, false) }
+        }
+    }
+    if from >= 4 && from <= 5 && to >= 5 { t = dashes(t.view_of()) }
+    if from <= 6 && to >= 6 && o.stops.len() > 0 { t = drop_words(t.view_of(), opts, move o.stops) }
+    if from <= 7 && to >= 7 {
+        for r in o.rules { t = replace(t.view_of(), opts[r.old.from..r.old.to], opts[r.new.from..r.new.to]) }
+    }
+    if from <= 8 && to >= 8 {
+        if modern { return budget(t.view_of(), max, sep, flags) }
+        if max > 0 { t = truncate(t.view_of(), max, DASH[0..1], flags)? }
+        if opts.len() > 0 && !(sep.len() == 1 && sep[0] == '-') { t = replace(t.view_of(), DASH[0..1], sep) }
+    }
+    t
+}
+
+/// Runs the chosen stages. Answers `DONE` plus the length of the result, which is in `out` only if
+/// it fits; or one of the codes below `DONE`.
+@export("slugblood_run")
+pub fn slugblood_run(text: [u8], flags: u64, max: i64, opts: [u8], mut out: [u8]) -> u64 {
+    let r = run(text, flags, max, opts) catch { Refusal { code } => return code }
+    let n = r.len()
+    if n <= out.len() {
+        let _ = std.slice.copy_bytes(mut out[0..n], r.view_of())
+    }
+    DONE + n
+}
+
+/// The common case in one pass: ASCII text, default options but for case and a one-byte
+/// separator. Answers 1 if the text is not of that kind or `out` is shorter than it.
+@export("slugblood_plain")
+pub fn slugblood_plain(text: [u8], lowercase: u32, dash: u32, mut out: [u8]) -> u64 {
+    if out.len() < text.len() { return ASK_BACKEND }
+    let seen: u8 = 0
+    let amps: u8 = 0
+    for b in text {
+        seen = seen | b
+        amps = amps | (if b == '&' { 1u8 } else { 0u8 })
+    }
+    if seen >= 0x80 || amps != 0 { return ASK_BACKEND }
+    DONE + fused(text, true, lowercase != 0, dash.to_u8(), mut out)
+}
