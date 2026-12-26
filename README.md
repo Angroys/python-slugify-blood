@@ -1,12 +1,13 @@
-# python-slugify-blood
+# python-slugify-blood: a python-slugify alternative in Blood for slugifying text in Python
 
-python-slugify 9.2.1 rebuilt in Blood, with a thin Python wrapper (ctypes). Same functions,
-arguments, defaults, results and errors; installed, it takes the place of `slugify`.
+python-slugify-blood is an independent port of [python-slugify](https://github.com/un33k/python-slugify) 9.2.1 rebuilt in [Blood](https://github.com/anomalyco/blood) with a thin Python ctypes wrapper. It converts text into slugs with the same functions, arguments, defaults, results, and errors, and takes the place of `slugify` once installed. It is for Python users on Apple silicon Macs (macOS 15 or later) who want faster text slugification without changing existing `import slugify` code. It is not affiliated with python-slugify and currently ships only a macOS arm64 library.
 
 ```python
 from slugify_blood import slugify
 slugify("C'est déjà l'été.")   # c-est-deja-l-ete
 ```
+
+Part of [Mac on Blood](https://github.com/Angroys/mac-on-blood), a collection of open source tools and Python libraries rebuilt in Blood.
 
 ## Install
 
@@ -91,3 +92,17 @@ python-slugify is by Val Neekman (MIT). Its transliteration table comes from tex
 Mikhail Korobov, after Sean M. Burke's Text::Unidecode (Artistic License or GPL); `gen.py` changed
 its layout, not its content. Both licences are in `licenses/`. Character data comes from
 the Unicode Character Database (Unicode License, https://www.unicode.org/license.txt).
+
+## Questions
+
+### Can python-slugify-blood replace python-slugify?
+
+On macOS 15 or later with Apple silicon, it replaces `import slugify` with the same public functions, defaults, and errors, and passed 140 of 141 of the original's tests on Python 3.13. However, it only builds a macOS arm64 library, uses Unicode 17.0 for `allow_unicode` on all Python versions, refuses `bytes` in `smart_truncate` with a TypeError, and omits private helpers except `_replace_disallowed_unicode`.
+
+### How fast is python-slugify-blood compared to python-slugify?
+
+In benchmarks measured by this project on Python 3.15.2 on Apple silicon, 10,000 English titles took 9.3 ms versus 51.8 ms for python-slugify, and one 1 MB English text took 0.7 ms versus 33.6 ms. Some cases are slower or close, such as 10,000 titles with a custom `regex_pattern`, which took 55.8 ms versus 54.0 ms because Python's `re` module still runs custom patterns.
+
+### How do I install python-slugify-blood or switch back to python-slugify?
+
+Download the macOS arm64 wheel from the latest release and install it with `pip install`, with no compiler or Blood installation needed. You can fall back to the original for one run by setting `BLOOD_OFF=slugify`, or restore it with `pip uninstall python-slugify-blood`.
